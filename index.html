@@ -87,11 +87,10 @@
       </div>
 
       <div class="sub-toolbar-right">
-        <input type="file" id="pdfFileInput" accept="application/pdf" hidden />
-        <button id="btnUploadPdf" class="btn btn-dark-outline" type="button">
+        <label for="pdfFileInput" id="btnUploadPdf" class="btn btn-dark-outline" role="button" tabindex="0">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Cambiar PDF</span>
-        </button>
+        </label>
         <button id="btnOpenPhotoModal" class="btn btn-red-gradient" type="button">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span>Exportar PNG</span>
@@ -349,16 +348,16 @@
         Carga el PDF oficial de tu carrera UNAB para detectar automáticamente asignaturas, NRCs, secciones ligadas y horarios. <strong>Sin registro y 100% en tu navegador.</strong>
       </p>
 
-      <div id="uploadDropzone" class="upload-dropzone" role="button" tabindex="0">
+      <label for="pdfFileInput" id="uploadDropzone" class="upload-dropzone" tabindex="0">
         <div id="uploadIdleState" class="upload-zone-content">
           <div class="upload-zone-icon">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           </div>
           <div class="upload-zone-title">Arrastra tu archivo PDF aquí</div>
           <div class="upload-zone-sub">Formato compatible: Programación Académica UNAB (.pdf)</div>
-          <button id="btnSelectPdfModal" class="btn btn-red-gradient upload-cta" type="button">
+          <span id="btnSelectPdfModal" class="btn btn-red-gradient upload-cta">
             Seleccionar archivo PDF
-          </button>
+          </span>
         </div>
 
         <div id="uploadLoadingState" class="upload-zone-content hidden">
@@ -366,11 +365,14 @@
           <div class="upload-zone-title">Procesando tu programación académica...</div>
           <div class="upload-zone-sub">Identificando ramos, NRCs ligados y bloques horarios</div>
         </div>
-      </div>
+      </label>
 
       <div id="uploadErrorMsg" class="upload-error-msg hidden"></div>
     </div>
   </div>
+
+  <!-- Input de archivo fuera de .app-shell para que funcione siempre en todos los navegadores -->
+  <input type="file" id="pdfFileInput" accept=".pdf,application/pdf" class="sr-only-input" />
 
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>

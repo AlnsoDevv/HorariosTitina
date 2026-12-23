@@ -1154,13 +1154,7 @@
       }
     });
 
-    // Subir PDF (botón + modal inicial + drag & drop)
-    el.btnUploadPdf.addEventListener("click", () => el.pdfFileInput.click());
-    el.btnSelectPdfModal.addEventListener("click", (e) => {
-      e.stopPropagation();
-      el.pdfFileInput.click();
-    });
-    el.uploadDropzone.addEventListener("click", () => el.pdfFileInput.click());
+    // Subir PDF (nativo vía <label for="pdfFileInput"> + drag & drop)
     el.uploadDropzone.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.pdfFileInput.click(); }
     });
