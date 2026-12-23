@@ -143,12 +143,44 @@
     return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
   }
 
+  function stripAccents(str) {
+    return String(str || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function normalizeActivityType(raw) {
+    const clean = stripAccents(String(raw || "")).toUpperCase().replace(/[^A-Z]/g, "");
+    if (!clean) return "TEO";
+    if (clean.startsWith("TEO")) return "TEO";
+    if (clean.startsWith("AYU")) return "AYU";
+    if (clean.startsWith("TER")) return "TER";
+    if (clean.startsWith("LAB")) return "LAB";
+    if (clean.startsWith("CLI")) return "CLI";
+    if (clean.startsWith("TAL")) return "TAL";
+    if (clean.startsWith("PRA")) return "PRA";
+    if (clean.startsWith("SEM")) return "SEM";
+    return clean.slice(0, 3);
+  }
+
   function cleanProfessor(raw) {
     const s = String(raw || "").replace(/\s+/g, " ").trim();
-    if (!s || /^POR\s+DEFINIR(\s+POR\s+DEFINIR)?$/i.test(s)) {
-      return "Por definir";
+    if (!s) return "Por definir";
+
+    // Manejar profesores separados por "/" (ej: "JUAN PEREZ / JUAN PEREZ" o "JUAN PEREZ / POR DEFINIR POR DEFINIR")
+    const parts = s.split("/").map(p => p.trim()).filter(Boolean);
+    const cleaned = [];
+    const seen = new Set();
+
+    for (const part of parts) {
+      if (/^POR\s+DEFINIR(\s+POR\s+DEFINIR)?$/i.test(part)) continue;
+      const tc = toTitleCase(part);
+      const key = stripAccents(tc).toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(tc);
+      }
     }
-    return toTitleCase(s);
+
+    return cleaned.length > 0 ? cleaned.join(" / ") : "Por definir";
   }
 
   function toTitleCase(str) {
@@ -158,7 +190,7 @@
       .split(/\s+/)
       .filter(Boolean)
       .map((w, i) => {
-        if (w === "ii" || w === "iii" || w === "iv" || w === "v" || w === "vi") return w.toUpperCase();
+        if (w === "i" || w === "ii" || w === "iii" || w === "iv" || w === "v" || w === "vi") return w.toUpperCase();
         if (i > 0 && lowerWords.has(w)) return w;
         return w.charAt(0).toUpperCase() + w.slice(1);
       })
@@ -169,17 +201,25 @@
     if (!raw) return [];
     const cleaned = String(raw).replace(/\s+/g, " ");
     const matches = [];
-    const re = /(\d{3,6})\s*\(\s*([A-Z0-9]+)\s*\)/gi;
+    // Soporta tanto "9878(AYU)" como "13917(C1-AYU)" o con saltos de línea "13917(C1- AYU)"
+    const re = /(\d{3,6})\s*\(\s*([A-Z0-9\-\s]+?)\s*\)/gi;
     let m;
     while ((m = re.exec(cleaned)) !== null) {
-      matches.push({ nrc: m[1], tipo: m[2].toUpperCase() });
+      const nrc = m[1];
+      const inside = m[2].replace(/\s+/g, "").toUpperCase();
+      const typePart = inside.includes("-") ? inside.split("-").pop() : inside;
+      matches.push({ nrc, tipo: normalizeActivityType(typePart) });
     }
     return matches;
   }
 
   function parseScheduleString(raw) {
     if (!raw) return [];
-    const cleaned = String(raw).replace(/\s+/g, " ").trim();
+    // Unir guiones cortados por salto de línea en salas (ej: "C2- SAL307" -> "C2-SAL307")
+    const cleaned = String(raw)
+      .replace(/\s+/g, " ")
+      .replace(/([A-Z0-9])-\s+([A-Z0-9])/gi, "$1-$2")
+      .trim();
     if (!cleaned || cleaned === "-") return [];
 
     const parts = cleaned.split(";").map(p => p.trim()).filter(Boolean);
@@ -247,7 +287,7 @@
       const sec = {
         nrc,
         linkedRefs: parseLinkedString(ligadosRaw),
-        tipo: String(tipoRaw || "").trim().toUpperCase(),
+        tipo: normalizeActivityType(tipoRaw),
         codigo: String(codigoRaw || "").trim().toUpperCase(),
         seccion: String(seccionRaw || "").trim(),
         tituloRaw: String(tituloRaw || "").replace(/\s+/g, " ").trim(),
@@ -357,11 +397,11 @@
   }
 
   // =========================================================================
-  // PARSER DE ARCHIVOS PDF UNAB (usando PDF.js con coordenadas X/Y de columnas)
+  // PARSER DE ARCHIVOS PDF UNAB (Soporta formato Horizontal 2026 y Vertical 2027)
   // =========================================================================
   async function parseUnabPdfFile(file) {
     if (typeof pdfjsLib === "undefined") {
-      throw new Error("No se pudo cargar PDF.js (necesitas conexión a internet para subir un PDF nuevo). Puedes usar el horario precargado sin conexión.");
+      throw new Error("No se pudo cargar PDF.js (necesitas conexión a internet para leer el PDF).");
     }
 
     const arrayBuffer = await file.arrayBuffer();
@@ -376,9 +416,9 @@
       archivo: file.name
     };
 
-    // Columnas por defecto (proporcionales al ancho de página) en caso de que el header no se detecte exacto
     let colBounds = null;
     const rawRows = [];
+    let currentRow = null; // Persistir fila actual entre páginas si se corta al salto de página
 
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
       const page = await pdf.getPage(pageNum);
@@ -390,91 +430,110 @@
           const str = (it.str || "").trim();
           if (!str) return null;
           const x = it.transform[4];
-          const y = viewport.height - it.transform[5]; // Y de arriba hacia abajo
+          const y = viewport.height - it.transform[5];
           const width = it.width || 0;
-          return { str, x, y, width };
+          return { str, x, y, width, cx: x + width / 2 };
         })
         .filter(Boolean);
 
-      // Extraer metadatos en página 1
+      // Extraer metadatos y límites exactos de columnas en página 1
       if (pageNum === 1) {
-        const topItems = items.filter(it => it.y < viewport.height * 0.16);
+        const topItems = items.filter(it => it.y < viewport.height * 0.22);
         const topLines = groupIntoLines(topItems, 4);
         for (const line of topLines) {
           const txt = line.map(i => i.str).join(" ").trim();
-          const mPer = txt.match(/PROGRAMACION\s+ACADEMICA\s*[-–]\s*(\S+)/i);
-          if (mPer) meta.periodo = mPer[1];
-          else if (/^UNAB\d+/i.test(txt) || (meta.periodo && !meta.carrera && !/GENERADO|NRC|PAGINA/i.test(txt))) {
+          const norm = stripAccents(txt).toUpperCase();
+          const mPer = norm.match(/PROGRAMACION\s+ACADEMICA\s*[-–]\s*(.+)/);
+          if (mPer) {
+            meta.periodo = txt.replace(/^.*[-–]\s*/, "").trim();
+          } else if (/^UNAB\d+/.test(norm) || (meta.periodo && !meta.carrera && !/GENERADO|NRC|PAGINA|UNIVERSIDAD/.test(norm))) {
             meta.carrera = txt;
-          } else if (meta.carrera && !meta.sede && !/GENERADO|NRC|PAGINA|TIPO|CODIGO/i.test(txt)) {
+          } else if (meta.carrera && !meta.sede && !/GENERADO|NRC|PAGINA|TIPO|CODIGO|UNIVERSIDAD/.test(norm)) {
             meta.sede = txt;
           }
           const mGen = txt.match(/Generado el\s+(.+)/i);
           if (mGen) meta.generado = mGen[1];
         }
 
-        // Detectar límites X de columnas desde el encabezado de tabla
-        colBounds = detectColumnBounds(items, viewport.width);
+        colBounds = detectColumnBounds(items, viewport.width, viewport.height);
       }
 
       if (!colBounds) {
-        colBounds = defaultColumnBounds(viewport.width);
+        colBounds = defaultColumnBounds(viewport.width, viewport.height);
       }
 
-      // Filtrar elementos de ruido (encabezado de página, pie de página, header de tabla)
       const headerY = pageNum === 1 ? colBounds.headerBottomY : 0;
       const bodyItems = items.filter(it => {
         if (pageNum === 1 && it.y <= headerY) return false;
-        if (/^Generado el\s+/i.test(it.str)) return false;
-        if (/^P[aá]gina\s+\d+\s+de\s+\d+$/i.test(it.str)) return false;
+        const norm = stripAccents(it.str);
+        if (/^Generado el\s+/i.test(norm)) return false;
+        if (/^Pagina\s+\d+\s+de\s+\d+$/i.test(norm)) return false;
+        // Pie de página con número de página suelto en formato vertical 2027 (ej: "1", "2", ... abajo a la derecha)
+        if (it.y > viewport.height * 0.93 && /^\d{1,3}$/.test(norm)) return false;
         return true;
       });
 
-      // Agrupar en líneas visuales (Y similar)
       const lines = groupIntoLines(bodyItems, 3.5);
-      let currentRow = null;
 
       for (const line of lines) {
-        // Clasificar cada elemento de la línea en una columna 0..9
         const cols = Array.from({ length: 10 }, () => []);
         for (const it of line) {
-          const colIdx = getColumnIndex(it.x, colBounds.starts);
+          // Usar el centro X de cada elemento para asignar columna con máxima precisión (funciona en tablas centradas e izquierdas)
+          const colIdx = getColumnIndex(it.cx, colBounds.starts);
           cols[colIdx].push(it.str);
         }
         const colTexts = cols.map(c => c.join(" ").trim());
 
-        // ¿Comienza una nueva fila? Columna 0 tiene un NRC numérico (3 a 6 dígitos)
-        if (/^\d{3,6}$/.test(colTexts[0])) {
+        const nrcCol = colTexts[0].replace(/\s+/g, "");
+        const hasCodigo = /^[A-Z]{2,6}\d{2,4}[A-Z0-9]*$/i.test(colTexts[3].replace(/\s+/g, ""));
+        const hasSeccion = /^\d{1,4}$/.test(colTexts[4].replace(/\s+/g, ""));
+        const hasVacantes = /^\d{1,4}$/.test(colTexts[6].replace(/\s+/g, ""));
+
+        // ¿Comienza una nueva fila?
+        // En formato vertical 2027 el NRC de 5 dígitos se corta en 2 líneas ("2716" + "7"),
+        // así que una nueva fila tiene >= 3 dígitos en Col 0 Y además coincide con datos de inicio de fila (o no es un dígito suelto).
+        const isNewRow =
+          (/^\d{3,6}$/.test(nrcCol) && (hasCodigo || hasSeccion || hasVacantes || colTexts[2].length > 0)) ||
+          (/^\d{4,6}$/.test(nrcCol) && !currentRow);
+
+        if (isNewRow) {
           if (currentRow) rawRows.push(finalizeRow(currentRow));
           currentRow = colTexts;
+          currentRow[0] = nrcCol;
         } else if (currentRow) {
-          // Continuación de la fila actual (texto envuelto en varias líneas)
+          // Continuación de la fila actual (incluyendo NRC cortado en 2 líneas: "2716" + "7" -> "27167")
           for (let c = 0; c < 10; c++) {
-            if (colTexts[c]) {
-              if (c === 1) {
-                // NRC LIGADOS: puede cortarse justo antes de ')' o ','
-                currentRow[c] = (currentRow[c] ? currentRow[c] + " " : "") + colTexts[c];
-              } else {
-                currentRow[c] = currentRow[c] ? currentRow[c] + " " + colTexts[c] : colTexts[c];
-              }
+            if (!colTexts[c]) continue;
+            if (c === 0 && /^\d{1,2}$/.test(nrcCol) && currentRow[0].length <= 5) {
+              currentRow[0] += nrcCol;
+            } else if (c === 2) {
+              // TIPO ACTIVIDAD cortado a mitad de palabra ("AYUDANTI" + "A", "LABORATO" + "RIO")
+              currentRow[2] = currentRow[2]
+                ? (currentRow[2].length >= 5 && colTexts[2].length <= 3 ? currentRow[2] + colTexts[2] : currentRow[2] + " " + colTexts[2])
+                : colTexts[2];
+            } else {
+              currentRow[c] = currentRow[c] ? currentRow[c] + " " + colTexts[c] : colTexts[c];
             }
           }
         }
       }
-
-      if (currentRow) {
-        rawRows.push(finalizeRow(currentRow));
-      }
     }
 
-    if (rawRows.length === 0) {
+    if (currentRow) {
+      rawRows.push(finalizeRow(currentRow));
+    }
+
+    // Filtrar filas válidas que tengan NRC y Código de asignatura
+    const validRows = rawRows.filter(r => /^\d{3,6}$/.test(r[0]) && r[3].length >= 3);
+
+    if (validRows.length === 0) {
       throw new Error("No se detectaron filas de asignaturas con formato UNAB en este PDF.");
     }
 
     if (!meta.carrera) meta.carrera = file.name.replace(/\.pdf$/i, "");
     if (!meta.periodo) meta.periodo = "Actual";
 
-    return buildDataset(rawRows, meta);
+    return buildDataset(validRows, meta);
   }
 
   function groupIntoLines(items, yTolerance) {
@@ -492,67 +551,89 @@
     return lines;
   }
 
-  function detectColumnBounds(items, pageWidth) {
-    // Buscar las etiquetas del header de la tabla UNAB
-    const headerCandidates = items.filter(it => it.y > 40 && it.y < 220);
-    const findX = (regex) => {
-      const hit = headerCandidates.find(it => regex.test(it.str));
-      return hit ? hit : null;
+  function detectColumnBounds(items, pageWidth, pageHeight) {
+    // Buscar la fila del encabezado de tabla en la mitad superior de la página 1
+    const headerCandidates = items.filter(it => it.y > pageHeight * 0.06 && it.y < pageHeight * 0.32);
+
+    // Encontrar primero la Y donde aparece "MODALIDAD" o "VACANTES" para acotar la banda exacta del header
+    const anchor = headerCandidates.find(it => /^(MODALIDAD|VACANTES)$/i.test(stripAccents(it.str)));
+    const bandItems = anchor
+      ? headerCandidates.filter(it => Math.abs(it.y - anchor.y) <= 22)
+      : headerCandidates;
+
+    const findCol = (regex) => {
+      const hits = bandItems.filter(it => regex.test(stripAccents(it.str)));
+      if (hits.length === 0) return null;
+      // Si el header tiene 2 palabras ("NRC" + "LIGADOS"), combinar sus X si están en la misma columna
+      return hits[0];
     };
 
-    const c0 = findX(/^NRC$/i);
-    const c1 = findX(/^NRC\s*LIGADOS$/i) || findX(/^LIGADOS$/i);
-    const c2 = findX(/^TIPO$/i) || findX(/^ACTIVIDAD$/i);
-    const c3 = findX(/^CODIGO$/i) || findX(/^ASIGNATURA$/i);
-    const c4 = findX(/^SECCION$/i);
-    const c5 = findX(/^TITULO$/i);
-    const c6 = findX(/^VACANTES$/i);
-    const c7 = findX(/^NOMBRE\s*PROFESOR$/i) || findX(/^PROFESOR$/i);
-    const c8 = findX(/^HORARIO$/i);
-    const c9 = findX(/^MODALIDAD$/i);
+    // Identificar cada uno de los 10 encabezados en orden de izquierda a derecha
+    const nrcHits = bandItems.filter(it => /^NRC$/i.test(stripAccents(it.str))).sort((a, b) => a.x - b.x);
+    const c0 = nrcHits[0] || null;
+    const c1 = findCol(/^NRC\s*LIGADOS$/i) || findCol(/^LIGADOS$/i) || nrcHits[1] || null;
+    const c2 = findCol(/^TIPO(\s+ACTIVIDAD)?$/i) || findCol(/^ACTIVIDAD$/i);
+    const c3 = findCol(/^CODIGO(\s+ASIGNATURA)?$/i) || findCol(/^ASIGNATURA$/i);
+    const c4 = findCol(/^SECCION$/i);
+    const c5 = findCol(/^TITULO$/i);
+    const c6 = findCol(/^VACANTES$/i);
+    const c7 = findCol(/^NOMBRE\s*PROFESOR$/i) || findCol(/^PROFESOR$/i);
+    const c8 = findCol(/^HORARIO$/i);
+    const c9 = findCol(/^MODALIDAD$/i);
 
     const found = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9];
     const validCount = found.filter(Boolean).length;
+    const isPortrait = pageHeight > pageWidth;
 
     if (validCount < 7) {
-      return defaultColumnBounds(pageWidth);
+      return defaultColumnBounds(pageWidth, pageHeight);
     }
 
-    // Los headers suelen estar centrados en su columna; usamos el borde izquierdo aproximado
-    // tomando el punto medio entre el header anterior y el actual (con ajustes finos para UNAB)
+    const headerYs = found.filter(Boolean).map(h => h.y);
+    const headerBottomY = Math.max(...headerYs) + 10;
+
+    // En formato Horizontal UNAB (2026), los textos de TITULO/PROFESOR/HORARIO están alineados a la izquierda
+    // mientras sus headers están centrados; usamos las proporciones exactas de esa plantilla.
+    if (!isPortrait) {
+      return { starts: defaultColumnBounds(pageWidth, pageHeight).starts, headerBottomY };
+    }
+
+    // En formato Vertical UNAB (2027), TODAS las celdas y headers están centrados en sus columnas,
+    // así que los puntos medios entre centros de encabezados dan límites exactos para cada columna.
+    const defStarts = defaultColumnBounds(pageWidth, pageHeight).starts;
     const centers = found.map((h, i) => {
-      if (h) return h.x + h.width / 2;
-      return defaultColumnBounds(pageWidth).starts[i] + 20;
+      if (h) return h.cx;
+      const nextS = i + 1 < 10 ? defStarts[i + 1] : pageWidth;
+      return (defStarts[i] + nextS) / 2;
     });
 
     const starts = [0];
     for (let i = 1; i < 10; i++) {
-      // Para columnas anchas a la derecha (TITULO, PROFESOR, HORARIO), su contenido está alineado a la izquierda
-      // mientras el header está centrado, así que usamos una heurística basada en los anchos reales de tabla UNAB
       starts.push((centers[i - 1] + centers[i]) / 2);
-    }
-
-    // Ajuste fino: en reportes Jasper/UNAB, la primera fila de datos tiene coordenadas exactas muy limpias.
-    // Calculamos el Y inferior del encabezado.
-    const headerYs = found.filter(Boolean).map(h => h.y);
-    const headerBottomY = Math.max(...headerYs) + 12;
-
-    // Refinar límites usando las proporciones reales del PDF UNAB cuando el header está centrado
-    // En la tabla UNAB Landscape (792pt de ancho):
-    // NRC: 0..0.075, LIGADOS: 0.075..0.145, TIPO: 0.145..0.20, CODIGO: 0.20..0.26,
-    // SECCION: 0.26..0.305, TITULO: 0.305..0.48, VACANTES: 0.48..0.53,
-    // PROFESOR: 0.53..0.72, HORARIO: 0.72..0.885, MODALIDAD: 0.885..1.0
-    const def = defaultColumnBounds(pageWidth);
-    // Combinar: si el header detectado concuerda razonablemente con el layout UNAB, usar los bordes exactos de celda
-    const isStandardUnab = c0 && c9 && Math.abs(c9.x / pageWidth - 0.90) < 0.08;
-    if (isStandardUnab) {
-      return { starts: def.starts, headerBottomY };
     }
 
     return { starts, headerBottomY };
   }
 
-  function defaultColumnBounds(w) {
+  function defaultColumnBounds(w, h) {
+    const isPortrait = h > w;
+    if (isPortrait) {
+      return {
+        starts: [
+          0,
+          w * 0.110, // NRC LIGADOS
+          w * 0.195, // TIPO ACTIVIDAD
+          w * 0.270, // CODIGO ASIGNATURA
+          w * 0.355, // SECCION
+          w * 0.420, // TITULO
+          w * 0.525, // VACANTES
+          w * 0.595, // NOMBRE PROFESOR
+          w * 0.745, // HORARIO
+          w * 0.855  // MODALIDAD
+        ],
+        headerBottomY: 165
+      };
+    }
     return {
       starts: [
         0,
@@ -572,25 +653,26 @@
 
   function getColumnIndex(x, starts) {
     for (let i = starts.length - 1; i >= 0; i--) {
-      if (x >= starts[i] - 3) return i;
+      if (x >= starts[i] - 2) return i;
     }
     return 0;
   }
 
   function finalizeRow(cols) {
-    // Limpiar espacios en NRC ligados (ej: "10010(TER )," -> "10010(TER),")
-    const ligados = cols[1].replace(/\(\s*([A-Z0-9]+)\s*\)/gi, "($1)").replace(/\s+,/g, ",");
+    const ligados = cols[1]
+      .replace(/\(\s*([A-Z0-9\-\s]+?)\s*\)/gi, (_, inner) => "(" + inner.replace(/\s+/g, "") + ")")
+      .replace(/\s+,/g, ",");
     return [
-      cols[0].trim(),
+      cols[0].replace(/\s+/g, "").trim(),
       ligados.trim(),
-      cols[2].trim(),
-      cols[3].trim(),
-      cols[4].trim(),
+      cols[2].replace(/\s+/g, " ").trim(),
+      cols[3].replace(/\s+/g, "").trim(),
+      cols[4].replace(/\s+/g, "").trim(),
       cols[5].replace(/\s+/g, " ").trim(),
       parseInt(cols[6], 10) || 0,
       cols[7].replace(/\s+/g, " ").trim(),
       cols[8].replace(/\s+/g, " ").trim(),
-      cols[9].trim()
+      cols[9].replace(/\s+/g, " ").trim()
     ];
   }
 
