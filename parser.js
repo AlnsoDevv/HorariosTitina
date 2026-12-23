@@ -398,6 +398,7 @@
     const linkedCount = allSections.filter(s => s.isLinkedChild).length;
 
     return {
+      rawRows,
       meta: meta || {},
       courses,
       coursesByCode,

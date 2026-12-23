@@ -16,6 +16,7 @@
   ];
 
   const STORAGE_KEY = "horariounab_state_v2";
+  const PDF_STORAGE_KEY = "horariounab_pdf_v1";
 
   const SVG_CHEVRON = `<svg class="course-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const SVG_TRASH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
@@ -205,7 +206,8 @@
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         schedules: state.schedules,
-        activeScheduleId: state.activeScheduleId
+        activeScheduleId: state.activeScheduleId,
+        showSaturday: state.showSaturday
       }));
     } catch (e) {}
   }
@@ -219,7 +221,34 @@
         state.schedules = parsed.schedules;
         state.activeScheduleId = parsed.activeScheduleId || parsed.schedules[0].id;
       }
+      if (typeof parsed.showSaturday === "boolean") {
+        state.showSaturday = parsed.showSaturday;
+      }
     } catch (e) {}
+  }
+
+  function savePdfToStorage(dataset) {
+    try {
+      if (!dataset || !Array.isArray(dataset.rawRows)) return;
+      localStorage.setItem(PDF_STORAGE_KEY, JSON.stringify({
+        rawRows: dataset.rawRows,
+        meta: dataset.meta || {}
+      }));
+    } catch (e) {
+      // Si el navegador no permite guardar o excede cuota, continuar sin romper nada
+    }
+  }
+
+  function loadPdfFromStorage() {
+    try {
+      const raw = localStorage.getItem(PDF_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.rawRows) && parsed.rawRows.length > 0) {
+        return UnabParser.buildDataset(parsed.rawRows, parsed.meta || {});
+      }
+    } catch (e) {}
+    return null;
   }
 
   let toastTimer = null;
@@ -247,7 +276,7 @@
   }
 
   // ==================== CARGA DE DATASET ====================
-  function loadDataset(dataset) {
+  function loadDataset(dataset, persistPdf = true) {
     state.dataset = dataset;
     state.isCustomPdf = true;
     state.expandedCourses.clear();
@@ -255,12 +284,17 @@
     state.autoResults = [];
     state.autoPreviewActive = false;
 
+    if (persistPdf) {
+      savePdfToStorage(dataset);
+    }
+
     for (const sched of state.schedules) {
       for (const codigo of Object.keys(sched.selectedByCourse)) {
         const sel = sched.selectedByCourse[codigo];
         if (!dataset.sectionsByNrc[sel.mainNrc]) delete sched.selectedByCourse[codigo];
       }
     }
+    saveState();
 
     el.uploadModal.classList.add("hidden");
     el.appShell.classList.remove("is-blurred");
@@ -1081,6 +1115,7 @@
 
     el.btnToggleSaturday.addEventListener("click", () => {
       state.showSaturday = !state.showSaturday;
+      saveState();
       renderTimetable();
     });
 
@@ -1211,10 +1246,16 @@
   function init() {
     loadState();
     bindEvents();
-    // Iniciar esperando que el usuario suba su PDF (con la grilla vacía difuminada de fondo)
-    el.appShell.classList.add("is-blurred");
-    el.uploadModal.classList.remove("hidden");
-    renderAll();
+    const savedDataset = loadPdfFromStorage();
+    if (savedDataset) {
+      // Restaurar automáticamente el último PDF y todos los horarios guardados en el navegador
+      loadDataset(savedDataset, false);
+    } else {
+      // Primera vez sin PDF guardado: esperar que el usuario suba su PDF
+      el.appShell.classList.add("is-blurred");
+      el.uploadModal.classList.remove("hidden");
+      renderAll();
+    }
   }
 
   init();
