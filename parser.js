@@ -1,0 +1,820 @@
+// Motor de parseo de PDFs UNAB, normalización de datos, detección de topes y generador automático de horarios
+
+(function (global) {
+  const DAYS_ORDER = ["LU", "MA", "MI", "JU", "VI", "SA", "DO"];
+  const DAY_LABELS = {
+    LU: "Lunes",
+    MA: "Martes",
+    MI: "Miércoles",
+    JU: "Jueves",
+    VI: "Viernes",
+    SA: "Sábado",
+    DO: "Domingo"
+  };
+
+  const ACTIVITY_LABELS = {
+    TEO: "Teoría",
+    AYU: "Ayudantía",
+    TAL: "Taller",
+    TER: "Terreno",
+    LAB: "Laboratorio",
+    CLI: "Clínica",
+    PRA: "Práctica",
+    SEM: "Seminario"
+  };
+
+  // Módulos horarios oficiales UNAB (45 min de clase + 10 min de recreo)
+  // Coinciden exactamente con todas las horas del PDF (08:30, 09:25, 10:20, 11:15, ..., 19:20+)
+  const UNAB_MODULES = [
+    { id: "M1",  start: "08:30", end: "09:15", startMin: 510,  endMin: 555  },
+    { id: "M2",  start: "09:25", end: "10:10", startMin: 565,  endMin: 610  },
+    { id: "M3",  start: "10:20", end: "11:05", startMin: 620,  endMin: 665  },
+    { id: "M4",  start: "11:15", end: "12:00", startMin: 675,  endMin: 720  },
+    { id: "M5",  start: "12:10", end: "12:55", startMin: 730,  endMin: 775  },
+    { id: "M6",  start: "13:05", end: "13:50", startMin: 785,  endMin: 830  },
+    { id: "M7",  start: "14:00", end: "14:45", startMin: 840,  endMin: 885  },
+    { id: "M8",  start: "14:55", end: "15:40", startMin: 895,  endMin: 940  },
+    { id: "M9",  start: "15:50", end: "16:35", startMin: 950,  endMin: 995  },
+    { id: "M10", start: "16:45", end: "17:30", startMin: 1005, endMin: 1050 },
+    { id: "M11", start: "17:40", end: "18:25", startMin: 1060, endMin: 1105 },
+    { id: "M12", start: "18:35", end: "19:20", startMin: 1115, endMin: 1160 },
+    { id: "M13", start: "19:30", end: "20:15", startMin: 1170, endMin: 1215 },
+    { id: "M14", start: "20:25", end: "21:10", startMin: 1225, endMin: 1270 },
+    { id: "M15", start: "21:20", end: "22:05", startMin: 1280, endMin: 1325 }
+  ];
+
+  function getActiveModules(items) {
+    let maxEnd = 1160; // M12 (19:20) por defecto
+    if (Array.isArray(items)) {
+      for (const it of items) {
+        const sec = it.section || it;
+        if (!sec || !sec.slots) continue;
+        for (const s of sec.slots) {
+          if (s.endMin > maxEnd) maxEnd = s.endMin;
+        }
+      }
+    }
+    let count = 12;
+    while (count < UNAB_MODULES.length && UNAB_MODULES[count - 1].endMin < maxEnd) {
+      count++;
+    }
+    return UNAB_MODULES.slice(0, count);
+  }
+
+  function getSlotModuleBounds(slot, modules) {
+    const n = modules.length;
+    let startPos = 0;
+    let endPos = n;
+
+    // Posición de inicio exacta
+    if (slot.startMin <= modules[0].startMin) {
+      startPos = 0;
+    } else {
+      startPos = n - 1;
+      for (let i = 0; i < n; i++) {
+        const m = modules[i];
+        if (slot.startMin <= m.startMin) {
+          startPos = i;
+          break;
+        }
+        if (slot.startMin <= m.endMin) {
+          startPos = i + (slot.startMin - m.startMin) / (m.endMin - m.startMin);
+          break;
+        }
+        // Si cae en el recreo de 10 min entre módulo i y módulo i+1, alinear al inicio de i+1
+        if (i + 1 < n && slot.startMin < modules[i + 1].startMin) {
+          startPos = i + 1;
+          break;
+        }
+      }
+    }
+
+    // Posición de término exacta
+    if (slot.endMin >= modules[n - 1].endMin) {
+      endPos = n;
+    } else {
+      endPos = 1;
+      for (let i = 0; i < n; i++) {
+        const m = modules[i];
+        if (slot.endMin <= m.startMin) {
+          endPos = i;
+          break;
+        }
+        if (slot.endMin <= m.endMin) {
+          const frac = (slot.endMin - m.startMin) / (m.endMin - m.startMin);
+          endPos = frac >= 0.96 ? i + 1 : i + frac;
+          break;
+        }
+        if (i + 1 < n && slot.endMin <= modules[i + 1].startMin) {
+          endPos = i + 1;
+          break;
+        }
+      }
+    }
+
+    if (endPos <= startPos) endPos = Math.min(n, startPos + 1);
+    return { startPos, endPos };
+  }
+
+  function calcBlockPx(startPos, endPos, rowH, gap) {
+    const pitch = rowH + gap;
+    const sFloor = Math.floor(startPos);
+    const sFrac = startPos - sFloor;
+    const top = sFloor * pitch + sFrac * rowH;
+
+    const eFloor = Math.floor(endPos);
+    const eFrac = endPos - eFloor;
+    const bottom = eFrac < 0.001
+      ? eFloor * pitch - gap
+      : eFloor * pitch + eFrac * rowH;
+
+    return { top, height: Math.max(28, bottom - top) };
+  }
+
+  function timeToMin(hhmm) {
+    const parts = String(hhmm).trim().split(":");
+    if (parts.length !== 2) return 0;
+    return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
+  }
+
+  function minToTime(mins) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+  }
+
+  function cleanProfessor(raw) {
+    const s = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!s || /^POR\s+DEFINIR(\s+POR\s+DEFINIR)?$/i.test(s)) {
+      return "Por definir";
+    }
+    return toTitleCase(s);
+  }
+
+  function toTitleCase(str) {
+    const lowerWords = new Set(["de", "del", "la", "las", "el", "los", "y", "e", "en", "a", "al"]);
+    return String(str || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w, i) => {
+        if (w === "ii" || w === "iii" || w === "iv" || w === "v" || w === "vi") return w.toUpperCase();
+        if (i > 0 && lowerWords.has(w)) return w;
+        return w.charAt(0).toUpperCase() + w.slice(1);
+      })
+      .join(" ");
+  }
+
+  function parseLinkedString(raw) {
+    if (!raw) return [];
+    const cleaned = String(raw).replace(/\s+/g, " ");
+    const matches = [];
+    const re = /(\d{3,6})\s*\(\s*([A-Z0-9]+)\s*\)/gi;
+    let m;
+    while ((m = re.exec(cleaned)) !== null) {
+      matches.push({ nrc: m[1], tipo: m[2].toUpperCase() });
+    }
+    return matches;
+  }
+
+  function parseScheduleString(raw) {
+    if (!raw) return [];
+    const cleaned = String(raw).replace(/\s+/g, " ").trim();
+    if (!cleaned || cleaned === "-") return [];
+
+    const parts = cleaned.split(";").map(p => p.trim()).filter(Boolean);
+    const slots = [];
+
+    for (const part of parts) {
+      const m = part.match(/^(LU|MA|MI|JU|VI|SA|DO)\s+(\d{1,2}:\d{2})\s+A\s+(\d{1,2}:\d{2})(?:\s+(.*))?$/i);
+      if (m) {
+        const day = m[1].toUpperCase();
+        const start = m[2].padStart(5, "0");
+        const end = m[3].padStart(5, "0");
+        const startMin = timeToMin(start);
+        const endMin = timeToMin(end);
+        let room = (m[4] || "").trim();
+        if (room === "-" || room === "") room = "";
+        slots.push({
+          day,
+          dayIdx: DAYS_ORDER.indexOf(day),
+          start,
+          end,
+          startMin,
+          endMin,
+          room
+        });
+      }
+    }
+
+    slots.sort((a, b) => a.dayIdx - b.dayIdx || a.startMin - b.startMin);
+    return slots;
+  }
+
+  function slotsOverlap(slotA, slotB) {
+    if (slotA.day !== slotB.day) return false;
+    return slotA.startMin < slotB.endMin && slotB.startMin < slotA.endMin;
+  }
+
+  function sectionsConflict(secA, secB) {
+    if (!secA || !secB) return false;
+    for (const a of secA.slots) {
+      for (const b of secB.slots) {
+        if (slotsOverlap(a, b)) return true;
+      }
+    }
+    return false;
+  }
+
+  function listsConflict(listA, listB) {
+    for (const a of listA) {
+      for (const b of listB) {
+        if (sectionsConflict(a, b)) return true;
+      }
+    }
+    return false;
+  }
+
+  function buildDataset(rawRows, meta) {
+    const sectionsByNrc = {};
+    const allSections = [];
+
+    for (const row of rawRows) {
+      const [nrcRaw, ligadosRaw, tipoRaw, codigoRaw, seccionRaw, tituloRaw, vacantesRaw, profRaw, horarioRaw, modalidadRaw] = row;
+      const nrc = String(nrcRaw || "").trim();
+      if (!nrc) continue;
+
+      const sec = {
+        nrc,
+        linkedRefs: parseLinkedString(ligadosRaw),
+        tipo: String(tipoRaw || "").trim().toUpperCase(),
+        codigo: String(codigoRaw || "").trim().toUpperCase(),
+        seccion: String(seccionRaw || "").trim(),
+        tituloRaw: String(tituloRaw || "").replace(/\s+/g, " ").trim(),
+        titulo: toTitleCase(String(tituloRaw || "").replace(/\s+/g, " ").trim()),
+        vacantes: parseInt(vacantesRaw, 10) || 0,
+        profesorRaw: String(profRaw || "").replace(/\s+/g, " ").trim(),
+        profesor: cleanProfessor(profRaw),
+        horarioRaw: String(horarioRaw || "").replace(/\s+/g, " ").trim(),
+        slots: parseScheduleString(horarioRaw),
+        modalidad: String(modalidadRaw || "PRESENCIAL").trim().toUpperCase(),
+        isLinkedChild: false,
+        parentNrcs: [],
+        linkedByType: {}
+      };
+
+      sectionsByNrc[nrc] = sec;
+      allSections.push(sec);
+    }
+
+    // Resolver vínculos entre NRC principales y NRC ligados
+    for (const sec of allSections) {
+      if (sec.linkedRefs.length > 0) {
+        const byType = {};
+        for (const ref of sec.linkedRefs) {
+          const target = sectionsByNrc[ref.nrc];
+          if (target) {
+            target.isLinkedChild = true;
+            if (!target.parentNrcs.includes(sec.nrc)) {
+              target.parentNrcs.push(sec.nrc);
+            }
+            const t = target.tipo || ref.tipo;
+            if (!byType[t]) byType[t] = [];
+            byType[t].push(target);
+          }
+        }
+        // Ordenar opciones ligadas por sección
+        for (const t of Object.keys(byType)) {
+          byType[t].sort((a, b) => a.seccion.localeCompare(b.seccion, undefined, { numeric: true }));
+        }
+        sec.linkedByType = byType;
+      }
+    }
+
+    // Agrupar por asignatura
+    const coursesMap = {};
+    for (const sec of allSections) {
+      if (!coursesMap[sec.codigo]) {
+        coursesMap[sec.codigo] = {
+          codigo: sec.codigo,
+          titulo: sec.titulo,
+          tituloRaw: sec.tituloRaw,
+          mainSections: [],
+          childSections: [],
+          allSections: [],
+          hasLinked: false,
+          modalidades: new Set(),
+          dias: new Set(),
+          profesores: new Set()
+        };
+      }
+      const c = coursesMap[sec.codigo];
+      c.allSections.push(sec);
+      if (sec.isLinkedChild) {
+        c.childSections.push(sec);
+      } else {
+        c.mainSections.push(sec);
+      }
+      if (Object.keys(sec.linkedByType).length > 0) {
+        c.hasLinked = true;
+      }
+      c.modalidades.add(sec.modalidad);
+      sec.slots.forEach(s => c.dias.add(s.day));
+      if (sec.profesor !== "Por definir") c.profesores.add(sec.profesor);
+    }
+
+    const courses = Object.values(coursesMap).map(c => {
+      // Si por alguna razón todas las secciones estuvieran marcadas como child, mostrar todas
+      if (c.mainSections.length === 0) {
+        c.mainSections = [...c.allSections];
+      }
+      c.mainSections.sort((a, b) => a.seccion.localeCompare(b.seccion, undefined, { numeric: true }));
+      c.modalidades = Array.from(c.modalidades);
+      c.dias = Array.from(c.dias).sort((a, b) => DAYS_ORDER.indexOf(a) - DAYS_ORDER.indexOf(b));
+      c.profesores = Array.from(c.profesores).sort();
+      return c;
+    });
+
+    courses.sort((a, b) => a.codigo.localeCompare(b.codigo));
+
+    const coursesByCode = {};
+    courses.forEach(c => { coursesByCode[c.codigo] = c; });
+
+    const linkedCount = allSections.filter(s => s.isLinkedChild).length;
+
+    return {
+      meta: meta || {},
+      courses,
+      coursesByCode,
+      sectionsByNrc,
+      allSections,
+      stats: {
+        totalCourses: courses.length,
+        totalNrcs: allSections.length,
+        linkedCount
+      }
+    };
+  }
+
+  // =========================================================================
+  // PARSER DE ARCHIVOS PDF UNAB (usando PDF.js con coordenadas X/Y de columnas)
+  // =========================================================================
+  async function parseUnabPdfFile(file) {
+    if (typeof pdfjsLib === "undefined") {
+      throw new Error("No se pudo cargar PDF.js (necesitas conexión a internet para subir un PDF nuevo). Puedes usar el horario precargado sin conexión.");
+    }
+
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+
+    const meta = {
+      periodo: "",
+      carrera: "",
+      sede: "",
+      generado: "",
+      paginas: pdf.numPages,
+      archivo: file.name
+    };
+
+    // Columnas por defecto (proporcionales al ancho de página) en caso de que el header no se detecte exacto
+    let colBounds = null;
+    const rawRows = [];
+
+    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+      const page = await pdf.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.0 });
+      const textContent = await page.getTextContent();
+
+      const items = textContent.items
+        .map(it => {
+          const str = (it.str || "").trim();
+          if (!str) return null;
+          const x = it.transform[4];
+          const y = viewport.height - it.transform[5]; // Y de arriba hacia abajo
+          const width = it.width || 0;
+          return { str, x, y, width };
+        })
+        .filter(Boolean);
+
+      // Extraer metadatos en página 1
+      if (pageNum === 1) {
+        const topItems = items.filter(it => it.y < viewport.height * 0.16);
+        const topLines = groupIntoLines(topItems, 4);
+        for (const line of topLines) {
+          const txt = line.map(i => i.str).join(" ").trim();
+          const mPer = txt.match(/PROGRAMACION\s+ACADEMICA\s*[-–]\s*(\S+)/i);
+          if (mPer) meta.periodo = mPer[1];
+          else if (/^UNAB\d+/i.test(txt) || (meta.periodo && !meta.carrera && !/GENERADO|NRC|PAGINA/i.test(txt))) {
+            meta.carrera = txt;
+          } else if (meta.carrera && !meta.sede && !/GENERADO|NRC|PAGINA|TIPO|CODIGO/i.test(txt)) {
+            meta.sede = txt;
+          }
+          const mGen = txt.match(/Generado el\s+(.+)/i);
+          if (mGen) meta.generado = mGen[1];
+        }
+
+        // Detectar límites X de columnas desde el encabezado de tabla
+        colBounds = detectColumnBounds(items, viewport.width);
+      }
+
+      if (!colBounds) {
+        colBounds = defaultColumnBounds(viewport.width);
+      }
+
+      // Filtrar elementos de ruido (encabezado de página, pie de página, header de tabla)
+      const headerY = pageNum === 1 ? colBounds.headerBottomY : 0;
+      const bodyItems = items.filter(it => {
+        if (pageNum === 1 && it.y <= headerY) return false;
+        if (/^Generado el\s+/i.test(it.str)) return false;
+        if (/^P[aá]gina\s+\d+\s+de\s+\d+$/i.test(it.str)) return false;
+        return true;
+      });
+
+      // Agrupar en líneas visuales (Y similar)
+      const lines = groupIntoLines(bodyItems, 3.5);
+      let currentRow = null;
+
+      for (const line of lines) {
+        // Clasificar cada elemento de la línea en una columna 0..9
+        const cols = Array.from({ length: 10 }, () => []);
+        for (const it of line) {
+          const colIdx = getColumnIndex(it.x, colBounds.starts);
+          cols[colIdx].push(it.str);
+        }
+        const colTexts = cols.map(c => c.join(" ").trim());
+
+        // ¿Comienza una nueva fila? Columna 0 tiene un NRC numérico (3 a 6 dígitos)
+        if (/^\d{3,6}$/.test(colTexts[0])) {
+          if (currentRow) rawRows.push(finalizeRow(currentRow));
+          currentRow = colTexts;
+        } else if (currentRow) {
+          // Continuación de la fila actual (texto envuelto en varias líneas)
+          for (let c = 0; c < 10; c++) {
+            if (colTexts[c]) {
+              if (c === 1) {
+                // NRC LIGADOS: puede cortarse justo antes de ')' o ','
+                currentRow[c] = (currentRow[c] ? currentRow[c] + " " : "") + colTexts[c];
+              } else {
+                currentRow[c] = currentRow[c] ? currentRow[c] + " " + colTexts[c] : colTexts[c];
+              }
+            }
+          }
+        }
+      }
+
+      if (currentRow) {
+        rawRows.push(finalizeRow(currentRow));
+      }
+    }
+
+    if (rawRows.length === 0) {
+      throw new Error("No se detectaron filas de asignaturas con formato UNAB en este PDF.");
+    }
+
+    if (!meta.carrera) meta.carrera = file.name.replace(/\.pdf$/i, "");
+    if (!meta.periodo) meta.periodo = "Actual";
+
+    return buildDataset(rawRows, meta);
+  }
+
+  function groupIntoLines(items, yTolerance) {
+    const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+    const lines = [];
+    for (const it of sorted) {
+      const lastLine = lines[lines.length - 1];
+      if (lastLine && Math.abs(it.y - lastLine[0].y) <= yTolerance) {
+        lastLine.push(it);
+      } else {
+        lines.push([it]);
+      }
+    }
+    lines.forEach(l => l.sort((a, b) => a.x - b.x));
+    return lines;
+  }
+
+  function detectColumnBounds(items, pageWidth) {
+    // Buscar las etiquetas del header de la tabla UNAB
+    const headerCandidates = items.filter(it => it.y > 40 && it.y < 220);
+    const findX = (regex) => {
+      const hit = headerCandidates.find(it => regex.test(it.str));
+      return hit ? hit : null;
+    };
+
+    const c0 = findX(/^NRC$/i);
+    const c1 = findX(/^NRC\s*LIGADOS$/i) || findX(/^LIGADOS$/i);
+    const c2 = findX(/^TIPO$/i) || findX(/^ACTIVIDAD$/i);
+    const c3 = findX(/^CODIGO$/i) || findX(/^ASIGNATURA$/i);
+    const c4 = findX(/^SECCION$/i);
+    const c5 = findX(/^TITULO$/i);
+    const c6 = findX(/^VACANTES$/i);
+    const c7 = findX(/^NOMBRE\s*PROFESOR$/i) || findX(/^PROFESOR$/i);
+    const c8 = findX(/^HORARIO$/i);
+    const c9 = findX(/^MODALIDAD$/i);
+
+    const found = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9];
+    const validCount = found.filter(Boolean).length;
+
+    if (validCount < 7) {
+      return defaultColumnBounds(pageWidth);
+    }
+
+    // Los headers suelen estar centrados en su columna; usamos el borde izquierdo aproximado
+    // tomando el punto medio entre el header anterior y el actual (con ajustes finos para UNAB)
+    const centers = found.map((h, i) => {
+      if (h) return h.x + h.width / 2;
+      return defaultColumnBounds(pageWidth).starts[i] + 20;
+    });
+
+    const starts = [0];
+    for (let i = 1; i < 10; i++) {
+      // Para columnas anchas a la derecha (TITULO, PROFESOR, HORARIO), su contenido está alineado a la izquierda
+      // mientras el header está centrado, así que usamos una heurística basada en los anchos reales de tabla UNAB
+      starts.push((centers[i - 1] + centers[i]) / 2);
+    }
+
+    // Ajuste fino: en reportes Jasper/UNAB, la primera fila de datos tiene coordenadas exactas muy limpias.
+    // Calculamos el Y inferior del encabezado.
+    const headerYs = found.filter(Boolean).map(h => h.y);
+    const headerBottomY = Math.max(...headerYs) + 12;
+
+    // Refinar límites usando las proporciones reales del PDF UNAB cuando el header está centrado
+    // En la tabla UNAB Landscape (792pt de ancho):
+    // NRC: 0..0.075, LIGADOS: 0.075..0.145, TIPO: 0.145..0.20, CODIGO: 0.20..0.26,
+    // SECCION: 0.26..0.305, TITULO: 0.305..0.48, VACANTES: 0.48..0.53,
+    // PROFESOR: 0.53..0.72, HORARIO: 0.72..0.885, MODALIDAD: 0.885..1.0
+    const def = defaultColumnBounds(pageWidth);
+    // Combinar: si el header detectado concuerda razonablemente con el layout UNAB, usar los bordes exactos de celda
+    const isStandardUnab = c0 && c9 && Math.abs(c9.x / pageWidth - 0.90) < 0.08;
+    if (isStandardUnab) {
+      return { starts: def.starts, headerBottomY };
+    }
+
+    return { starts, headerBottomY };
+  }
+
+  function defaultColumnBounds(w) {
+    return {
+      starts: [
+        0,
+        w * 0.078, // NRC LIGADOS
+        w * 0.142, // TIPO ACTIVIDAD
+        w * 0.192, // CODIGO ASIGNATURA
+        w * 0.255, // SECCION
+        w * 0.298, // TITULO
+        w * 0.478, // VACANTES
+        w * 0.525, // NOMBRE PROFESOR
+        w * 0.715, // HORARIO
+        w * 0.882  // MODALIDAD
+      ],
+      headerBottomY: 115
+    };
+  }
+
+  function getColumnIndex(x, starts) {
+    for (let i = starts.length - 1; i >= 0; i--) {
+      if (x >= starts[i] - 3) return i;
+    }
+    return 0;
+  }
+
+  function finalizeRow(cols) {
+    // Limpiar espacios en NRC ligados (ej: "10010(TER )," -> "10010(TER),")
+    const ligados = cols[1].replace(/\(\s*([A-Z0-9]+)\s*\)/gi, "($1)").replace(/\s+,/g, ",");
+    return [
+      cols[0].trim(),
+      ligados.trim(),
+      cols[2].trim(),
+      cols[3].trim(),
+      cols[4].trim(),
+      cols[5].replace(/\s+/g, " ").trim(),
+      parseInt(cols[6], 10) || 0,
+      cols[7].replace(/\s+/g, " ").trim(),
+      cols[8].replace(/\s+/g, " ").trim(),
+      cols[9].trim()
+    ];
+  }
+
+  // =========================================================================
+  // GENERADOR AUTOMÁTICO DE HORARIOS SIN TOPES (respetando NRC LIGADOS)
+  // =========================================================================
+  function getCourseBundles(course, filters) {
+    const bundles = [];
+    const blockedDays = filters.blockedDays || new Set();
+    const minStart = filters.minStartMin || 0;
+    const maxEnd = filters.maxEndMin || 24 * 60;
+    const profFilter = (filters.preferredProfs && filters.preferredProfs[course.codigo]) || "";
+    const onlyPresencial = !!filters.onlyPresencial;
+
+    function sectionPasses(sec) {
+      if (onlyPresencial && sec.modalidad !== "PRESENCIAL") return false;
+      for (const s of sec.slots) {
+        if (blockedDays.has(s.day)) return false;
+        if (s.startMin < minStart) return false;
+        if (s.endMin > maxEnd) return false;
+      }
+      return true;
+    }
+
+    for (const main of course.mainSections) {
+      if (profFilter && main.profesor !== profFilter) continue;
+      if (!sectionPasses(main)) continue;
+
+      const linkedTypes = Object.keys(main.linkedByType);
+      if (linkedTypes.length === 0) {
+        bundles.push({
+          codigo: course.codigo,
+          main,
+          linked: [],
+          sections: [main]
+        });
+      } else {
+        // Producto cartesiano de 1 opción por cada tipo ligado (normalmente solo 1 tipo: AYU/TER/LAB/CLI)
+        const typeLists = linkedTypes.map(t =>
+          main.linkedByType[t].filter(sub => sectionPasses(sub) && !sectionsConflict(main, sub))
+        );
+        if (typeLists.some(l => l.length === 0)) continue;
+
+        const combos = cartesianProduct(typeLists);
+        for (const linkedChoice of combos) {
+          // Verificar que las sub-secciones no topen entre sí
+          let selfClash = false;
+          for (let i = 0; i < linkedChoice.length; i++) {
+            for (let j = i + 1; j < linkedChoice.length; j++) {
+              if (sectionsConflict(linkedChoice[i], linkedChoice[j])) {
+                selfClash = true;
+                break;
+              }
+            }
+          }
+          if (!selfClash) {
+            bundles.push({
+              codigo: course.codigo,
+              main,
+              linked: linkedChoice,
+              sections: [main, ...linkedChoice]
+            });
+          }
+        }
+      }
+    }
+
+    return bundles;
+  }
+
+  function cartesianProduct(arrays) {
+    return arrays.reduce((acc, curr) => {
+      const res = [];
+      for (const a of acc) {
+        for (const b of curr) {
+          res.push([...a, b]);
+        }
+      }
+      return res;
+    }, [[]]);
+  }
+
+  function scoreSchedule(bundles) {
+    const byDay = {};
+    let totalClassMins = 0;
+    let earliestStart = 24 * 60;
+    let latestEnd = 0;
+
+    for (const b of bundles) {
+      for (const sec of b.sections) {
+        for (const s of sec.slots) {
+          if (!byDay[s.day]) byDay[s.day] = [];
+          byDay[s.day].push(s);
+          totalClassMins += (s.endMin - s.startMin);
+          if (s.startMin < earliestStart) earliestStart = s.startMin;
+          if (s.endMin > latestEnd) latestEnd = s.endMin;
+        }
+      }
+    }
+
+    const daysCount = Object.keys(byDay).length;
+    let gapMins = 0;
+    let avgEnd = 0;
+    let avgStart = 0;
+
+    for (const day of Object.keys(byDay)) {
+      const list = byDay[day].sort((a, b) => a.startMin - b.startMin);
+      avgStart += list[0].startMin;
+      avgEnd += list[list.length - 1].endMin;
+      for (let i = 1; i < list.length; i++) {
+        const diff = list[i].startMin - list[i - 1].endMin;
+        // Restamos 10 min de recreo normal entre bloques UNAB
+        if (diff > 15) gapMins += diff;
+      }
+    }
+
+    if (daysCount > 0) {
+      avgStart /= daysCount;
+      avgEnd /= daysCount;
+    }
+
+    return {
+      daysCount,
+      gapMins,
+      totalClassMins,
+      avgStart,
+      avgEnd,
+      earliestStart,
+      latestEnd
+    };
+  }
+
+  function generateSchedules(dataset, courseCodes, filters = {}, maxResults = 150) {
+    const courseBundles = [];
+    for (const code of courseCodes) {
+      const course = dataset.coursesByCode[code];
+      if (!course) continue;
+      const bundles = getCourseBundles(course, filters);
+      if (bundles.length === 0) {
+        return {
+          results: [],
+          reason: `El ramo ${code} (${course.titulo}) no tiene secciones disponibles con los filtros aplicados.`
+        };
+      }
+      courseBundles.push({ code, bundles });
+    }
+
+    // Ordenar cursos con menos opciones primero para podar el árbol más rápido
+    courseBundles.sort((a, b) => a.bundles.length - b.bundles.length);
+
+    const results = [];
+    const chosen = [];
+    const seenFingerprints = new Set();
+
+    function backtrack(idx, currentSections) {
+      if (results.length >= maxResults) return;
+      if (idx === courseBundles.length) {
+        // Evitar duplicados visuales exactos (ej: 5 ayudantías en el mismo horario con "Por definir")
+        const fp = chosen
+          .map(b => `${b.codigo}:${b.main.nrc}:${b.linked.map(l => l.slots.map(s => `${s.day}${s.startMin}-${s.endMin}`).join(",")).join("|")}`)
+          .sort()
+          .join(";");
+        if (!seenFingerprints.has(fp)) {
+          seenFingerprints.add(fp);
+          const copy = [...chosen];
+          results.push({
+            bundles: copy,
+            metrics: scoreSchedule(copy)
+          });
+        }
+        return;
+      }
+
+      const { bundles } = courseBundles[idx];
+      for (const bundle of bundles) {
+        if (results.length >= maxResults) return;
+        if (!listsConflict(bundle.sections, currentSections)) {
+          chosen.push(bundle);
+          backtrack(idx + 1, [...currentSections, ...bundle.sections]);
+          chosen.pop();
+        }
+      }
+    }
+
+    backtrack(0, []);
+
+    const sortBy = filters.sortBy || "compact";
+    results.sort((a, b) => {
+      if (sortBy === "fewestDays") {
+        return a.metrics.daysCount - b.metrics.daysCount || a.metrics.gapMins - b.metrics.gapMins;
+      }
+      if (sortBy === "morning") {
+        return a.metrics.avgEnd - b.metrics.avgEnd || a.metrics.gapMins - b.metrics.gapMins;
+      }
+      if (sortBy === "afternoon") {
+        return b.metrics.avgStart - a.metrics.avgStart || a.metrics.gapMins - b.metrics.gapMins;
+      }
+      // compact (menos ventanas)
+      return a.metrics.gapMins - b.metrics.gapMins || a.metrics.daysCount - b.metrics.daysCount;
+    });
+
+    return {
+      results,
+      reason: results.length === 0 ? "No existe ninguna combinación sin tope de horario para los ramos y filtros seleccionados." : ""
+    };
+  }
+
+  global.UnabParser = {
+    DAYS_ORDER,
+    DAY_LABELS,
+    ACTIVITY_LABELS,
+    UNAB_MODULES,
+    getActiveModules,
+    getSlotModuleBounds,
+    calcBlockPx,
+    timeToMin,
+    minToTime,
+    parseLinkedString,
+    parseScheduleString,
+    slotsOverlap,
+    sectionsConflict,
+    listsConflict,
+    buildDataset,
+    parseUnabPdfFile,
+    generateSchedules
+  };
+})(window);
