@@ -307,20 +307,22 @@
       allSections.push(sec);
     }
 
-    // Resolver vínculos entre NRC principales y NRC ligados
+    // Resolver vínculos entre NRC principales y NRC ligados (verificando mismo código de ramo)
     for (const sec of allSections) {
       if (sec.linkedRefs.length > 0) {
         const byType = {};
         for (const ref of sec.linkedRefs) {
           const target = sectionsByNrc[ref.nrc];
-          if (target) {
+          if (target && target.codigo === sec.codigo) {
             target.isLinkedChild = true;
             if (!target.parentNrcs.includes(sec.nrc)) {
               target.parentNrcs.push(sec.nrc);
             }
             const t = target.tipo || ref.tipo;
             if (!byType[t]) byType[t] = [];
-            byType[t].push(target);
+            if (!byType[t].some(x => x.nrc === target.nrc)) {
+              byType[t].push(target);
+            }
           }
         }
         // Ordenar opciones ligadas por sección
@@ -364,6 +366,19 @@
     }
 
     const courses = Object.values(coursesMap).map(c => {
+      // Si el ramo tiene secciones principales (TEO/TAL) que ligan a un tipo hijo (ej: CLI, AYU, TER, LAB),
+      // excluir de mainSections cualquier hijo huérfano cuyo padre no venía en el PDF para evitar inscripciones incompletas.
+      const linkedChildTypes = new Set();
+      for (const s of c.mainSections) {
+        Object.keys(s.linkedByType).forEach(t => linkedChildTypes.add(t));
+      }
+      if (linkedChildTypes.size > 0) {
+        const cleanMains = c.mainSections.filter(s => !linkedChildTypes.has(s.tipo) || Object.keys(s.linkedByType).length > 0);
+        if (cleanMains.length > 0) {
+          c.mainSections = cleanMains;
+        }
+      }
+
       // Si por alguna razón todas las secciones estuvieran marcadas como child, mostrar todas
       if (c.mainSections.length === 0) {
         c.mainSections = [...c.allSections];
